@@ -13,13 +13,75 @@ No policy, registry, Java, Windows feature, browser or network changes.
 [CmdletBinding()]
 param(
     [ValidatePattern('^S-1-\d+(-\d+)+$')][string]$UserSid,
+    [ValidateSet('Auto','Always','Never')][string]$ColorMode='Auto',
     [switch]$ConfigurationOnly,
     [switch]$Detailed,
     # Retained for compatibility: Trusted Sites is always checked.
     [switch]$CheckTrustedSitesOnDomainJoined
 )
 $ErrorActionPreference = 'Stop'
-if ($env:OS -ne 'Windows_NT') { Write-Output 'ERROR: This audit must run on Windows.'; exit 2 }
+
+# Presentation only. In Auto mode use host colors only for a real interactive console.
+# Never mode preserves plain success-stream output for RMM/pipeline capture.
+$script:UseColor=$false
+if($ColorMode -eq 'Always'){$script:UseColor=$true}
+elseif($ColorMode -eq 'Auto'){
+    try{$script:UseColor=($Host.Name -eq 'ConsoleHost' -and [Environment]::UserInteractive -and -not [Console]::IsOutputRedirected -and -not $env:NO_COLOR)}catch{$script:UseColor=$false}
+}
+$script:ChildColorMode=if($script:UseColor){'Always'}else{'Never'}
+function Get-StatusColor([string]$Status) {
+    switch($Status){
+        'PASS' {'Green'}
+        'FAIL' {'Red'}
+        'REVIEW' {'Yellow'}
+        'PENDING' {'Yellow'}
+        'MANUAL' {'Magenta'}
+        'INFO' {'Cyan'}
+        'SKIP' {'Gray'}
+        default {'White'}
+    }
+}
+function Write-Display([AllowEmptyString()][string]$Text,[ConsoleColor]$Color,[switch]$Banner) {
+    if($script:UseColor){
+        if($Banner){Write-Host $Text -ForegroundColor White -BackgroundColor DarkBlue}
+        elseif($PSBoundParameters.ContainsKey('Color')){Write-Host $Text -ForegroundColor $Color}
+        else{Write-Host $Text}
+    }else{Write-Output $Text}
+}
+function Write-Section([string]$Title) {
+    Write-Display ''
+    if($script:UseColor){
+        $line=('  '+$Title).PadRight(76)
+        Write-Display $line -Banner
+        Write-Display ('-' * 76) -Color Cyan
+    }else{
+        Write-Display ('=' * 76)
+        Write-Display ('  ' + $Title)
+        Write-Display ('-' * 76)
+    }
+}
+function Write-StatusLine([string]$Status,[string]$Label,[string]$Indent='  ') {
+    $prefix=('{0}[{1,-7}] ' -f $Indent,$Status)
+    if($script:UseColor){
+        Write-Host $prefix -ForegroundColor (Get-StatusColor $Status) -NoNewline
+        Write-Host $Label
+    }else{Write-Output ($prefix+$Label)}
+}
+function Write-CountSummary([System.Collections.IDictionary]$Counts,[string]$Indent='  ') {
+    $parts=@(foreach($key in $Counts.Keys){"$key $($Counts[$key])"})
+    if($script:UseColor){
+        Write-Host $Indent -NoNewline
+        $i=0
+        foreach($key in $Counts.Keys){
+            if($i){Write-Host '  |  ' -NoNewline}
+            Write-Host $parts[$i] -ForegroundColor (Get-StatusColor $key) -NoNewline
+            $i++
+        }
+        Write-Host ''
+    }else{Write-Output ($Indent+($parts -join '  |  '))}
+}
+
+if ($env:OS -ne 'Windows_NT') { Write-Display 'ERROR: This audit must run on Windows.' -Color Red; exit 2 }
 try {
 $configPath=Join-Path $PSScriptRoot 'deployment.local.json'
 if(-not (Test-Path -LiteralPath $configPath -PathType Leaf)){throw 'Missing deployment.local.json. Copy deployment.example.json and supply your deployment values.'}
@@ -29,7 +91,7 @@ if($TrustedDomain -notmatch '^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.
 if([string]$config.SiteListSHA256 -notmatch '^[A-Fa-f0-9]{64}$'){throw 'Set the approved sites.xml SHA256 in deployment.local.json.'}
 $expectedSites=@($config.ExpectedSites)
 if(-not $expectedSites.Count -or @($expectedSites|Where-Object{$_ -isnot [string] -or -not $_ -or $_ -match 'example\.invalid'}).Count -or @($expectedSites|Select-Object -Unique).Count -ne $expectedSites.Count){throw 'Supply unique ExpectedSites from the approved XML.'}
-} catch {Write-Output ('[FAIL] Configuration: '+$_.Exception.Message);exit 1}
+} catch {Write-Display ('[FAIL] Configuration: '+$_.Exception.Message);exit 1}
 $script:Results = New-Object 'System.Collections.Generic.List[object]'
 $view = if ([Environment]::Is64BitOperatingSystem) { [Microsoft.Win32.RegistryView]::Registry64 } else { [Microsoft.Win32.RegistryView]::Default }
 $lm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,$view)
@@ -37,20 +99,14 @@ $users = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHiv
 $lm32 = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry32)
 $win = $env:windir
 $nativeSystem = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { Join-Path $win 'Sysnative' } else { Join-Path $win 'System32' }
-function Write-Section([string]$Title) {
-    Write-Output ''
-    Write-Output ('=' * 76)
-    Write-Output ('  ' + $Title)
-    Write-Output ('-' * 76)
-}
 function Add-Result {
     param([string]$Id,[string]$Check,[ValidateSet('PASS','FAIL','REVIEW','SKIP','INFO','MANUAL')][string]$Status,[string]$Expected,[string]$Actual,[string]$Details='')
     $script:Results.Add([pscustomobject]@{ID=$Id;Check=$Check;Status=$Status;Expected=$Expected;Actual=$Actual;Details=$Details})
-    Write-Output ("  [{0,-7}] {1,-7} {2}" -f $Status,$Id,$Check)
-    Write-Output ("             Actual   : {0}" -f $Actual)
+    Write-StatusLine $Status ("{0,-7} {1}" -f $Id,$Check)
+    Write-Display ("             Actual   : {0}" -f $Actual)
     if ($Detailed -or $Status -ne 'PASS') {
-        Write-Output ("             Expected : {0}" -f $Expected)
-        if ($Details) { Write-Output ("             Details  : {0}" -f $Details) }
+        Write-Display ("             Expected : {0}" -f $Expected)
+        if ($Details) { Write-Display ("             Details  : {0}" -f $Details) }
     }
 }
 function Read-Reg {
@@ -78,7 +134,8 @@ function Get-SafeXml([string]$Path) {
     $r = [System.Xml.XmlReader]::Create($Path,$settings)
     try { $d=New-Object System.Xml.XmlDocument; $d.XmlResolver=$null; $d.Load($r); return ,$d } finally { $r.Dispose() }
 }
-Write-Output ('ORACLE SETUP VALIDATION | ' + $env:COMPUTERNAME + ' | ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'))
+Write-Section 'ORACLE WORKSTATION | VALIDATION'
+Write-Display ('ORACLE SETUP VALIDATION | ' + $env:COMPUTERNAME + ' | ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'))
 Write-Section '01  Workstation and execution context'
 $os = $null; $cs = $null
 try {
@@ -173,8 +230,9 @@ Write-Section '05  Trusted Sites - machine and user profiles'
 try{
  $helperPath=Join-Path $PSScriptRoot 'Set-OracleTrustedSites.ps1'
  if(-not (Test-Path -LiteralPath $helperPath -PathType Leaf)){throw "Missing helper $helperPath"}
- if((Get-FileHash -LiteralPath $helperPath -Algorithm SHA256).Hash -ine "cd31bfa5ac788058228d015a14cb9a85f01a240a5cf4e4bc6ee2aa785796cb87"){throw 'Trusted Sites helper hash mismatch'}
+ if((Get-FileHash -LiteralPath $helperPath -Algorithm SHA256).Hash -ine "27f2dda9e4c7c37e0831d41f5986519dc23465f948a47cc27e1bcc89f7ed15db"){throw 'Trusted Sites helper hash mismatch'}
  $argsList=@('-NoProfile','-NonInteractive','-File',('"{0}"' -f $helperPath),'-Mode','Audit','-TrustedDomain',$TrustedDomain)
+ $argsList+=@('-ColorMode',$script:ChildColorMode)
  if($UserSid){$argsList+=@('-UserSid',$UserSid)}
  $process=Start-Process (Join-Path $nativeSystem 'WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $argsList -Wait -PassThru -NoNewWindow
  $status=if($process.ExitCode -eq 0){'PASS'}elseif($process.ExitCode -eq 1){'FAIL'}else{'REVIEW'}
@@ -235,20 +293,20 @@ else{Add-Result '10.1' 'Microsoft Edge installation' REVIEW 'Machine-installed m
 Add-Result '10.2' 'Edge restart after policy changes' MANUAL 'Restart Edge in intended user session' 'Not provable from registry or file timestamps' 'No browser processes were restarted.'
 Add-Result '10.3' 'Enterprise Mode Site List loaded in Edge' MANUAL 'edge://compat/enterprise: version >=7; all approved URLs listed with correct engine' 'Disk XML and registry audited; browser loading not proven' 'Confirm in actual user browser.'
 Add-Result '10.4' 'IE mode diagnostics / actual Oracle launch' MANUAL 'edge://compat/iediagnostic and successful intended Oracle session in IE mode' 'Interactive verification required' 'No network requests, logins or legacy executables launched.'
-Write-Output ''
-Write-Output 'SECURITY NOTE: Java 6u45 and SMBv1 are legacy high-risk dependencies. Audit only; no changes performed. Do not enable SMB1 server solely to satisfy a screenshot.'
+Write-Display ''
+Write-Display 'SECURITY NOTE: Java 6u45 and SMBv1 are legacy high-risk dependencies. Audit only; no changes performed. Do not enable SMB1 server solely to satisfy a screenshot.' -Color Yellow
 Write-Section 'AUDIT SUMMARY'
 $counts=@{}
 foreach($status in @('PASS','FAIL','REVIEW','MANUAL','SKIP','INFO')) { $counts[$status]=@($script:Results|Where-Object{$_.Status -eq $status}).Count }
-Write-Output ('  PASS {0}  |  FAIL {1}  |  REVIEW {2}  |  MANUAL {3}  |  SKIP {4}  |  INFO {5}' -f $counts.PASS,$counts.FAIL,$counts.REVIEW,$counts.MANUAL,$counts.SKIP,$counts.INFO)
-Write-Output '  Counts are audit checks; detailed profile counts are shown above.'
+Write-CountSummary ([ordered]@{PASS=$counts.PASS;FAIL=$counts.FAIL;REVIEW=$counts.REVIEW;MANUAL=$counts.MANUAL;SKIP=$counts.SKIP;INFO=$counts.INFO})
+Write-Display '  Counts are audit checks; detailed profile counts are shown above.'
 $fail=@($script:Results|Where-Object{$_.Status -eq 'FAIL'})
 $review=@($script:Results|Where-Object{$_.Status -eq 'REVIEW'})
 $manual=@($script:Results|Where-Object{$_.Status -eq 'MANUAL'})
-Write-Output "  Outstanding checks:"
-foreach($row in @($script:Results|Where-Object{$_.Status -in @('FAIL','REVIEW','MANUAL')})){Write-Output ("    [{0,-7}] {1} {2}" -f $row.Status,$row.ID,$row.Check)}
+Write-Display "  Outstanding checks:"
+foreach($row in @($script:Results|Where-Object{$_.Status -in @('FAIL','REVIEW','MANUAL')})){Write-StatusLine $row.Status ("{0} {1}" -f $row.ID,$row.Check) "    "}
 $lm.Dispose();$lm32.Dispose();$users.Dispose()
-if($fail.Count){Write-Output '  RESULT: CONFIGURATION FAILED (exit 1)';exit 1}
-if($review.Count -or ($manual.Count -and -not $ConfigurationOnly)){Write-Output '  RESULT: VERIFICATION INCOMPLETE (exit 2)';exit 2}
-Write-Output '  RESULT: CONFIGURATION PASSED (exit 0); manual browser/user checks are still required for full deployment acceptance.'
+if($fail.Count){Write-Display '  RESULT: CONFIGURATION FAILED (exit 1)' -Color Red;exit 1}
+if($review.Count -or ($manual.Count -and -not $ConfigurationOnly)){Write-Display '  RESULT: VERIFICATION INCOMPLETE (exit 2)' -Color Yellow;exit 2}
+Write-Display '  RESULT: CONFIGURATION PASSED (exit 0); manual browser/user checks are still required for full deployment acceptance.' -Color Green
 exit 0

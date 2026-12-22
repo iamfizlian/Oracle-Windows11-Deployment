@@ -9,6 +9,7 @@ when missing. SMB1 server is separate opt-in, not needed to access shares.
 #>
 [CmdletBinding()]
 param(
+ [ValidateSet('Auto','Always','Never')][string]$ColorMode='Auto',
  [string]$PackageRoot=$PSScriptRoot,
  [string]$LGPOPath,
  [ValidatePattern('^S-1-\d+(-\d+)+$')][string]$UserSid,
@@ -19,9 +20,70 @@ param(
  [switch]$ReplaceExistingTemplates
 )
 $ErrorActionPreference='Stop'
-if($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitProcess){Write-Output 'FAIL: native 64-bit Windows PowerShell required.';exit 1}
+
+# Presentation only. In Auto mode use host colors only for a real interactive console.
+# Never mode preserves plain success-stream output for RMM/pipeline capture.
+$script:UseColor=$false
+if($ColorMode -eq 'Always'){$script:UseColor=$true}
+elseif($ColorMode -eq 'Auto'){
+    try{$script:UseColor=($Host.Name -eq 'ConsoleHost' -and [Environment]::UserInteractive -and -not [Console]::IsOutputRedirected -and -not $env:NO_COLOR)}catch{$script:UseColor=$false}
+}
+$script:ChildColorMode=if($script:UseColor){'Always'}else{'Never'}
+function Get-StatusColor([string]$Status) {
+    switch($Status){
+        'PASS' {'Green'}
+        'FAIL' {'Red'}
+        'REVIEW' {'Yellow'}
+        'PENDING' {'Yellow'}
+        'MANUAL' {'Magenta'}
+        'INFO' {'Cyan'}
+        'SKIP' {'Gray'}
+        default {'White'}
+    }
+}
+function Write-Display([AllowEmptyString()][string]$Text,[ConsoleColor]$Color,[switch]$Banner) {
+    if($script:UseColor){
+        if($Banner){Write-Host $Text -ForegroundColor White -BackgroundColor DarkBlue}
+        elseif($PSBoundParameters.ContainsKey('Color')){Write-Host $Text -ForegroundColor $Color}
+        else{Write-Host $Text}
+    }else{Write-Output $Text}
+}
+function Write-Section([string]$Title) {
+    Write-Display ''
+    if($script:UseColor){
+        $line=('  '+$Title).PadRight(76)
+        Write-Display $line -Banner
+        Write-Display ('-' * 76) -Color Cyan
+    }else{
+        Write-Display ('=' * 76)
+        Write-Display ('  ' + $Title)
+        Write-Display ('-' * 76)
+    }
+}
+function Write-StatusLine([string]$Status,[string]$Label,[string]$Indent='  ') {
+    $prefix=('{0}[{1,-7}] ' -f $Indent,$Status)
+    if($script:UseColor){
+        Write-Host $prefix -ForegroundColor (Get-StatusColor $Status) -NoNewline
+        Write-Host $Label
+    }else{Write-Output ($prefix+$Label)}
+}
+function Write-CountSummary([System.Collections.IDictionary]$Counts,[string]$Indent='  ') {
+    $parts=@(foreach($key in $Counts.Keys){"$key $($Counts[$key])"})
+    if($script:UseColor){
+        Write-Host $Indent -NoNewline
+        $i=0
+        foreach($key in $Counts.Keys){
+            if($i){Write-Host '  |  ' -NoNewline}
+            Write-Host $parts[$i] -ForegroundColor (Get-StatusColor $key) -NoNewline
+            $i++
+        }
+        Write-Host ''
+    }else{Write-Output ($Indent+($parts -join '  |  '))}
+}
+
+if($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitProcess){Write-Display 'FAIL: native 64-bit Windows PowerShell required.' -Color Red;exit 1}
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
-if(-not (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){Write-Output 'FAIL: Administrator or SYSTEM required.';exit 1}
+if(-not (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){Write-Display 'FAIL: Administrator or SYSTEM required.' -Color Red;exit 1}
 $script:Fail=0;$script:Review=0;$script:Reboot=$false
 $script:Counts=[ordered]@{PASS=0;FAIL=0;REVIEW=0;PENDING=0;INFO=0}
 $script:BackupRows=New-Object 'System.Collections.Generic.List[object]'
@@ -39,18 +101,12 @@ $policies=[ordered]@{
  InternetExplorerModeToolbarButtonEnabled=1
  InternetExplorerIntegrationReloadInIEModeAllowed=1
 }
-function Write-Section([string]$Title) {
-    Write-Output ''
-    Write-Output ('=' * 76)
-    Write-Output ('  ' + $Title)
-    Write-Output ('-' * 76)
-}
 function Report([string]$State,[string]$Step,[string]$Detail){
  if($script:Counts.Contains($State)){$script:Counts[$State]++}
  if($State -eq 'FAIL'){$script:Fail++}
  if($State -eq 'REVIEW'){$script:Review++}
- Write-Output ("  [{0,-7}] {1}" -f $State,$Step)
- Write-Output ("             {0}" -f $Detail)
+ Write-StatusLine $State $Step
+ Write-Display ("             {0}" -f $Detail)
 }
 function Step([string]$Name,[scriptblock]$Work){try{& $Work}catch{Report FAIL $Name $_.Exception.Message}}
 function Read-Reg($Root,[string]$Key,[string]$Name){
@@ -116,8 +172,8 @@ function Enable-CheckedFeature([string]$Name){
  else{throw "$Name returned state $state"}
 }
 Write-Section "ORACLE WORKSTATION | DEPLOYMENT"
-Write-Output "Oracle deployment on $env:COMPUTERNAME at $(Get-Date -Format s)"
-Write-Output 'WARNING: Java 6u45 and SMBv1 are unsupported legacy dependencies. Use only on authorized Oracle workstations.'
+Write-Display "Oracle deployment on $env:COMPUTERNAME at $(Get-Date -Format s)"
+Write-Display 'WARNING: Java 6u45 and SMBv1 are unsupported legacy dependencies. Use only on authorized Oracle workstations.' -Color Yellow
 Write-Section '01  Preflight and package validation'
 try{
  $configPath=Join-Path $PSScriptRoot 'deployment.local.json'
@@ -140,7 +196,7 @@ try{
  @('Enterprise_IE_Mode\C-windows-PolicyDefinitions-en-US\msedgeupdate.adml','0db5f58c4ab01b45627a18b995f46500fad633d5d58a9087e177f31f9aa8d4c4',"$env:windir\PolicyDefinitions\en-US\msedgeupdate.adml")
  )
  $resolved=@(foreach($row in $payload){[pscustomobject]@{Source=(Resolve-Payload $row[0] $row[1]);Target=$row[2]}})
- $null=Resolve-Payload 'Set-OracleTrustedSites.ps1' 'cd31bfa5ac788058228d015a14cb9a85f01a240a5cf4e4bc6ee2aa785796cb87'
+ $null=Resolve-Payload 'Set-OracleTrustedSites.ps1' '27f2dda9e4c7c37e0831d41f5986519dc23465f948a47cc27e1bcc89f7ed15db'
  $siteSource=Resolve-Payload 'sites.xml' ([string]$config.SiteListSHA256)
  $jre=Resolve-Payload 'jre-6u45-windows-i586.exe' '48c2893738109b833b07ecc7129879dc900c272ebefdad41826ff93d543ca4e9'
  if(-not $LGPOPath -and (Test-Path -LiteralPath (Join-Path $PackageRoot 'LGPO.exe'))){$LGPOPath=Join-Path $PackageRoot 'LGPO.exe'}
@@ -151,7 +207,7 @@ try{
  }
  New-Item -Path $backup -ItemType Directory -Force|Out-Null
  Report PASS 'Preflight' "All six original files and Trusted Sites helper validated by SHA256. Backups: $backup"
-}catch{Report FAIL 'Preflight' $_.Exception.Message;Write-Section 'DEPLOYMENT RESULT: FAILED (exit 1)';Write-Output 'Preflight did not pass; no deployment steps started.';exit 1}
+}catch{Report FAIL 'Preflight' $_.Exception.Message;Write-Section 'DEPLOYMENT RESULT: FAILED (exit 1)';Write-Display 'Preflight did not pass; no deployment steps started.' -Color Yellow;exit 1}
 Write-Section '02  Edge policy templates and site list'
 # Step 1: avoid creating mismatched template pairs when an existing template differs.
 $blockedTemplates=@($resolved|Where-Object{(Test-Path -LiteralPath $_.Target -PathType Leaf) -and ((Get-FileHash -LiteralPath $_.Target).Hash -ne (Get-FileHash -LiteralPath $_.Source).Hash)})
@@ -193,6 +249,7 @@ Step 'Step 6 Trusted Sites - all profiles' {
  $helperPath=Join-Path $PackageRoot 'Set-OracleTrustedSites.ps1'
  if(-not (Test-Path -LiteralPath $helperPath -PathType Leaf)){throw "Missing Trusted Sites helper: $helperPath"}
  $argsList=@('-NoProfile','-NonInteractive','-File',('"{0}"' -f $helperPath),'-Mode','Apply','-TrustedDomain',$TrustedDomain)
+ $argsList+=@('-ColorMode',$script:ChildColorMode)
  if($UserSid){$argsList+=@('-UserSid',$UserSid)}
  $process=Start-Process (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $argsList -Wait -PassThru -NoNewWindow
  if($process.ExitCode -eq 1){throw 'Trusted Sites failed for one or more profiles; see output above.'}
@@ -225,17 +282,17 @@ Step 'SMB1 server' {
  else{$f=Get-WindowsOptionalFeature -Online -FeatureName 'SMB1Protocol-Server';Report INFO 'SMB1 server' "Left unchanged ($($f.State)); only opt in if separately required."}
 }
 Write-Section 'DEPLOYMENT SUMMARY'
-Write-Output ('  PASS {0}  |  FAIL {1}  |  REVIEW {2}  |  PENDING {3}  |  INFO {4}' -f $script:Counts.PASS,$script:Counts.FAIL,$script:Counts.REVIEW,$script:Counts.PENDING,$script:Counts.INFO)
-Write-Output '  Counts are deployment check rows; detailed profile counts are shown above.'
-Write-Output ("  Reboot required : {0}" -f $script:Reboot)
-Write-Output ("  Backup location : {0}" -f $backup)
+Write-CountSummary $script:Counts
+Write-Display '  Counts are deployment check rows; detailed profile counts are shown above.'
+Write-Display ("  Reboot required : {0}" -f $script:Reboot)
+Write-Display ("  Backup location : {0}" -f $backup)
 $lm.Dispose();$lm32.Dispose();$hku.Dispose()
-if($script:Fail){Write-Output '  RESULT: FAILED (exit 1) - correct failed checks and rerun.';exit 1}
-if($script:Review){Write-Output '  RESULT: REVIEW REQUIRED (exit 2) - resolve review items before acceptance.';exit 2}
-if($script:Reboot){Write-Output '  RESULT: REBOOT REQUIRED (exit 3010) - reboot and rerun the audit.';exit 3010}
-Write-Output '  RESULT: CONFIGURATION APPLIED (exit 0)'
-Write-Output '  Acceptance: restart Edge normally; confirm edge://policy,'
-Write-Output '              edge://compat/enterprise, edge://compat/iediagnostic'
-Write-Output '              and successful Oracle launch as the intended user.'
-Write-Output '  No forced Edge or Windows restart.'
+if($script:Fail){Write-Display '  RESULT: FAILED (exit 1) - correct failed checks and rerun.' -Color Red;exit 1}
+if($script:Review){Write-Display '  RESULT: REVIEW REQUIRED (exit 2) - resolve review items before acceptance.' -Color Yellow;exit 2}
+if($script:Reboot){Write-Display '  RESULT: REBOOT REQUIRED (exit 3010) - reboot and rerun the audit.' -Color Yellow;exit 3010}
+Write-Display '  RESULT: CONFIGURATION APPLIED (exit 0)' -Color Green
+Write-Display '  Acceptance: restart Edge normally; confirm edge://policy,'
+Write-Display '              edge://compat/enterprise, edge://compat/iediagnostic'
+Write-Display '              and successful Oracle launch as the intended user.'
+Write-Display '  No forced Edge or Windows restart.'
 exit 0

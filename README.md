@@ -26,7 +26,7 @@ The apply script calls the Trusted Sites helper automatically, backs up changed 
 .\Test-OracleSetup.ps1
 ```
 
-Use `-Detailed` to display expected values and details even for successful checks. Default output shows every check and its observed value; failure, review, and manual checks include expected values and supporting details. Plain-text sections and status labels work in Datto output without ANSI colors.
+Use `-Detailed` to display expected values and details even for successful checks. Default output shows every check and its observed value; failure, review, and manual checks include expected values and supporting details. Interactive PowerShell displays blue section banners and colored status labels: green PASS, red FAIL, yellow REVIEW/PENDING, magenta MANUAL, cyan INFO. The final result and counts are colored as well. Both entry points accept `-ColorMode Auto` (default), `-ColorMode Always` (force host colors), or `-ColorMode Never` (plain success-stream output for Datto or piping/redirecting). Set `NO_COLOR` to suppress Auto colors. The Trusted Sites helper automatically follows the parent mode. No ANSI control codes are introduced into plain output.
 
 The audit does not change settings; it temporarily mounts offline user registry hives and unloads its own mounts. Confirm the effective site list and policy in Edge after a normal restart and test the application in the intended user's browser.
 

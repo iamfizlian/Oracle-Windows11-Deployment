@@ -10,11 +10,72 @@ Domain/roaming policies can override preferences; conflicting explicit
 policies are reported, not overwritten. Run elevated / Datto SYSTEM, x64.
 #>
 [CmdletBinding()]
-param([ValidateSet('Apply','Audit')][string]$Mode='Apply',[Parameter(Mandatory=$true)][ValidatePattern('^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$')][string]$TrustedDomain,[ValidatePattern('^S-1-\d+(-\d+)+$')][string]$UserSid)
+param([ValidateSet('Auto','Always','Never')][string]$ColorMode='Auto',[ValidateSet('Apply','Audit')][string]$Mode='Apply',[Parameter(Mandatory=$true)][ValidatePattern('^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$')][string]$TrustedDomain,[ValidatePattern('^S-1-\d+(-\d+)+$')][string]$UserSid)
 $ErrorActionPreference='Stop'
-if($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitProcess){Write-Output 'FAIL: native x64 Windows PowerShell required';exit 1}
+
+# Presentation only. In Auto mode use host colors only for a real interactive console.
+# Never mode preserves plain success-stream output for RMM/pipeline capture.
+$script:UseColor=$false
+if($ColorMode -eq 'Always'){$script:UseColor=$true}
+elseif($ColorMode -eq 'Auto'){
+    try{$script:UseColor=($Host.Name -eq 'ConsoleHost' -and [Environment]::UserInteractive -and -not [Console]::IsOutputRedirected -and -not $env:NO_COLOR)}catch{$script:UseColor=$false}
+}
+$script:ChildColorMode=if($script:UseColor){'Always'}else{'Never'}
+function Get-StatusColor([string]$Status) {
+    switch($Status){
+        'PASS' {'Green'}
+        'FAIL' {'Red'}
+        'REVIEW' {'Yellow'}
+        'PENDING' {'Yellow'}
+        'MANUAL' {'Magenta'}
+        'INFO' {'Cyan'}
+        'SKIP' {'Gray'}
+        default {'White'}
+    }
+}
+function Write-Display([AllowEmptyString()][string]$Text,[ConsoleColor]$Color,[switch]$Banner) {
+    if($script:UseColor){
+        if($Banner){Write-Host $Text -ForegroundColor White -BackgroundColor DarkBlue}
+        elseif($PSBoundParameters.ContainsKey('Color')){Write-Host $Text -ForegroundColor $Color}
+        else{Write-Host $Text}
+    }else{Write-Output $Text}
+}
+function Write-Section([string]$Title) {
+    Write-Display ''
+    if($script:UseColor){
+        $line=('  '+$Title).PadRight(76)
+        Write-Display $line -Banner
+        Write-Display ('-' * 76) -Color Cyan
+    }else{
+        Write-Display ('=' * 76)
+        Write-Display ('  ' + $Title)
+        Write-Display ('-' * 76)
+    }
+}
+function Write-StatusLine([string]$Status,[string]$Label,[string]$Indent='  ') {
+    $prefix=('{0}[{1,-7}] ' -f $Indent,$Status)
+    if($script:UseColor){
+        Write-Host $prefix -ForegroundColor (Get-StatusColor $Status) -NoNewline
+        Write-Host $Label
+    }else{Write-Output ($prefix+$Label)}
+}
+function Write-CountSummary([System.Collections.IDictionary]$Counts,[string]$Indent='  ') {
+    $parts=@(foreach($key in $Counts.Keys){"$key $($Counts[$key])"})
+    if($script:UseColor){
+        Write-Host $Indent -NoNewline
+        $i=0
+        foreach($key in $Counts.Keys){
+            if($i){Write-Host '  |  ' -NoNewline}
+            Write-Host $parts[$i] -ForegroundColor (Get-StatusColor $key) -NoNewline
+            $i++
+        }
+        Write-Host ''
+    }else{Write-Output ($Indent+($parts -join '  |  '))}
+}
+
+if($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitProcess){Write-Display 'FAIL: native x64 Windows PowerShell required' -Color Red;exit 1}
 $id=[Security.Principal.WindowsIdentity]::GetCurrent()
-if(-not (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){Write-Output 'FAIL: elevated PowerShell required';exit 1}
+if(-not (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){Write-Display 'FAIL: elevated PowerShell required' -Color Red;exit 1}
 $view=[Microsoft.Win32.RegistryView]::Registry64
 $lm=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,$view)
 $hku=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::Users,$view)
@@ -26,8 +87,8 @@ $script:before=New-Object 'System.Collections.Generic.List[object]'
 $backup=Join-Path (Join-Path $env:ProgramData 'OracleLegacySetup\TrustedSitesBackups') ((Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+$PID)
 function Report($Status,$Label,$Message){
  switch($Status){'PASS'{$script:pass++};'FAIL'{$script:fail++};'REVIEW'{$script:review++}}
- Write-Output ("    [{0,-7}] {1}" -f $Status,$Label)
- Write-Output ("               {0}" -f $Message)
+ Write-StatusLine $Status $Label "    "
+ Write-Display ("               {0}" -f $Message)
 }
 function Read-Reg($Root,[string]$Path,[string]$Name){
  $k=$Root.OpenSubKey($Path,$false)
@@ -108,7 +169,8 @@ function Process-Hive([string]$Sid,[string]$LocalPath,[string]$Label){
   }
  }
 }
-Write-Output "Oracle Trusted Sites - $Mode on $env:COMPUTERNAME"
+Write-Section 'TRUSTED SITES | PROFILE CHECKS'
+Write-Display "Oracle Trusted Sites - $Mode on $env:COMPUTERNAME"
 try{
  if($Mode -eq 'Apply'){New-Item -ItemType Directory -Path $backup -Force|Out-Null}
  Check-Policy $lm 'HKLM'
@@ -138,8 +200,9 @@ try{
  }
 }catch{Report REVIEW 'Trusted Sites' $_.Exception.Message}
 finally{$lm.Dispose();$hku.Dispose()}
-if($Mode -eq 'Apply'){Write-Output "Original changed registry values: $backup"}
-Write-Output ("    PROFILE SUMMARY  |  PASS {0}  |  FAIL {1}  |  REVIEW {2}" -f $script:pass,$script:fail,$script:review)
+if($Mode -eq 'Apply'){Write-Display "Original changed registry values: $backup"}
+Write-Display '    PROFILE SUMMARY' -Color Cyan
+Write-CountSummary ([ordered]@{PASS=$script:pass;FAIL=$script:fail;REVIEW=$script:review}) '    '
 if($script:fail){exit 1}
 if($script:review){exit 2}
 exit 0

@@ -14,6 +14,7 @@ No policy, registry, Java, Windows feature, browser or network changes.
 param(
     [ValidatePattern('^S-1-\d+(-\d+)+$')][string]$UserSid,
     [switch]$ConfigurationOnly,
+    [switch]$Detailed,
     # Retained for compatibility: Trusted Sites is always checked.
     [switch]$CheckTrustedSitesOnDomainJoined
 )
@@ -36,13 +37,21 @@ $users = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHiv
 $lm32 = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry32)
 $win = $env:windir
 $nativeSystem = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { Join-Path $win 'Sysnative' } else { Join-Path $win 'System32' }
+function Write-Section([string]$Title) {
+    Write-Output ''
+    Write-Output ('=' * 76)
+    Write-Output ('  ' + $Title)
+    Write-Output ('-' * 76)
+}
 function Add-Result {
     param([string]$Id,[string]$Check,[ValidateSet('PASS','FAIL','REVIEW','SKIP','INFO','MANUAL')][string]$Status,[string]$Expected,[string]$Actual,[string]$Details='')
     $script:Results.Add([pscustomobject]@{ID=$Id;Check=$Check;Status=$Status;Expected=$Expected;Actual=$Actual;Details=$Details})
-    Write-Output "[$Status] $Id - $Check"
-    Write-Output "  Expected: $Expected"
-    Write-Output "  Actual:   $Actual"
-    if ($Details) { Write-Output "  Details:  $Details" }
+    Write-Output ("  [{0,-7}] {1,-7} {2}" -f $Status,$Id,$Check)
+    Write-Output ("             Actual   : {0}" -f $Actual)
+    if ($Detailed -or $Status -ne 'PASS') {
+        Write-Output ("             Expected : {0}" -f $Expected)
+        if ($Details) { Write-Output ("             Details  : {0}" -f $Details) }
+    }
 }
 function Read-Reg {
     param([Microsoft.Win32.RegistryKey]$Root,[string]$Path,[string]$Name)
@@ -70,6 +79,7 @@ function Get-SafeXml([string]$Path) {
     try { $d=New-Object System.Xml.XmlDocument; $d.XmlResolver=$null; $d.Load($r); return ,$d } finally { $r.Dispose() }
 }
 Write-Output ('ORACLE SETUP VALIDATION | ' + $env:COMPUTERNAME + ' | ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'))
+Write-Section '01  Workstation and execution context'
 $os = $null; $cs = $null
 try {
     $os = Get-CimInstance Win32_OperatingSystem
@@ -83,6 +93,7 @@ try {
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $admin = (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 Add-Result '0.3' 'Audit context' INFO 'Elevated 64-bit PowerShell preferred' "$($identity.Name); elevated=$admin; PowerShell=$($PSVersionTable.PSVersion); 64bit process=$([Environment]::Is64BitProcess)"
+Write-Section '02  Edge administrative templates'
 # Step 1: validate exact files, XML type and supplied hash. A valid newer template
 # can legitimately differ; mark REVIEW rather than overwrite it.
 $templates = @(
@@ -117,6 +128,7 @@ foreach($t in $templates) {
     } catch { Add-Result $t[0] "Template $($t[1])" FAIL $path $_.Exception.Message }
 }
 Add-Result '1.5' 'Local Group Policy editor' $(if(Test-Path (Join-Path $nativeSystem 'gpedit.msc')){'PASS'}else{'FAIL'}) 'gpedit.msc available' (Join-Path $nativeSystem 'gpedit.msc')
+Write-Section '03  Microsoft Edge IE-mode policies'
 $edgeKey = 'SOFTWARE\Policies\Microsoft\Edge'
 foreach($p in $edgePolicies) { Compare-Reg $p[0] $p[1] $edgeKey $p[2] $p[3] $p[4] }
 try {
@@ -127,6 +139,7 @@ try {
 # deployment can pass the effective registry checks without writing Registry.pol.
 $polPath=Join-Path $nativeSystem 'GroupPolicy\Machine\Registry.pol'
 Add-Result 'GPO' 'Local policy file (source evidence)' INFO 'Effective registry values audited separately' $(if(Test-Path -LiteralPath $polPath){"Present: $polPath"}else{"Not present: $polPath"}) 'Presence alone does not establish local GPO contents. Datto registry deployment need not create Registry.pol.'
+Write-Section '04  Enterprise Mode site list'
 # Step 3: supplied site list, version and all required site/compatibility pairs.
 
 $siteFile = 'C:\sites.xml'
@@ -153,13 +166,14 @@ if($siteDoc) {
     $extra=@($siteDoc.SelectNodes('/site-list/site')|Where-Object{$expectedSites -notcontains $_.GetAttribute('url')})
     if($extra.Count){Add-Result '3.5' 'Additional site-list entries' REVIEW 'Only approved entries, or separately approved additions' (($extra|ForEach-Object{$_.GetAttribute('url')}) -join '; ')}
 }
+Write-Section '05  Trusted Sites - machine and user profiles'
 # Step 6: inspect computer, existing profiles and Default profile.
 # The helper temporarily mounts offline hives in Audit mode, writes no values,
 # and unloads only its own temporary mounts.
 try{
  $helperPath=Join-Path $PSScriptRoot 'Set-OracleTrustedSites.ps1'
  if(-not (Test-Path -LiteralPath $helperPath -PathType Leaf)){throw "Missing helper $helperPath"}
- if((Get-FileHash -LiteralPath $helperPath -Algorithm SHA256).Hash -ine "a69a927950da337c7d4704311b27839ed1dc544d1664e19720b3cf2dac6e8041"){throw 'Trusted Sites helper hash mismatch'}
+ if((Get-FileHash -LiteralPath $helperPath -Algorithm SHA256).Hash -ine "cd31bfa5ac788058228d015a14cb9a85f01a240a5cf4e4bc6ee2aa785796cb87"){throw 'Trusted Sites helper hash mismatch'}
  $argsList=@('-NoProfile','-NonInteractive','-File',('"{0}"' -f $helperPath),'-Mode','Audit','-TrustedDomain',$TrustedDomain)
  if($UserSid){$argsList+=@('-UserSid',$UserSid)}
  $process=Start-Process (Join-Path $nativeSystem 'WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $argsList -Wait -PassThru -NoNewWindow
@@ -167,6 +181,7 @@ try{
  Add-Result '6' 'Trusted Sites and HTTPS requirement across profiles' $status 'Machine, every existing user, Default template (unless specific SID supplied)' "Helper exit $($process.ExitCode); per-profile evidence above"
  Add-Result '6.4' 'Effective Trusted Sites in actual user session' MANUAL 'Internet Options: wildcard present and HTTPS required unchecked' 'Confirm actual user and browser; domain policies may override.'
 }catch{Add-Result '6' 'Trusted Sites all profiles' REVIEW 'Successful per-profile audit' $_.Exception.Message}
+Write-Section '06  Java runtime (x86)'
 # Check the supplied 32-bit Java installation without executing the old runtime.
 $javaVersion='1.6.0_45'
 $javaKey="SOFTWARE\JavaSoft\Java Runtime Environment\$javaVersion"
@@ -196,6 +211,7 @@ try {
     }}finally{$uninstall.Dispose()}}
     Add-Result '8.4' 'Java installed-program registration' $(if($installed.Count){'PASS'}else{'REVIEW'}) 'Java(TM) 6 Update 45 (x86)' $(if($installed.Count){$installed -join '; '}else{'No matching 32-bit uninstall record'})
 } catch { Add-Result '8' 'Java installation' REVIEW 'JRE 6u45 x86 registered and installed' $_.Exception.Message }
+Write-Section '07  Windows SMB features'
 # GPEDIT updates.docx screenshot highlights SMB1 parent; SMB Direct also checked.
 # Other visible features were not highlighted instructions. Do not alter them.
 try {
@@ -207,6 +223,7 @@ try {
         Add-Result $item[0] $item[2] $st $(if($item[3] -eq 'info'){'Report only; requirement not stated separately'}else{'Enabled'}) "$($item[1]): $state"
     }
 } catch { Add-Result '9' 'Windows optional features' REVIEW 'SMB1Protocol / SMB1Protocol-Client / SMBDirect' $_.Exception.Message 'Run elevated, preferably 64-bit Windows PowerShell.' }
+Write-Section '08  Browser and application acceptance'
 # Edge installation and user-visible diagnostics.
 $edgeCandidates=@()
 foreach($base in @([Environment]::GetEnvironmentVariable('ProgramFiles(x86)'),[Environment]::GetEnvironmentVariable('ProgramW6432'),$env:ProgramFiles)){
@@ -220,14 +237,18 @@ Add-Result '10.3' 'Enterprise Mode Site List loaded in Edge' MANUAL 'edge://comp
 Add-Result '10.4' 'IE mode diagnostics / actual Oracle launch' MANUAL 'edge://compat/iediagnostic and successful intended Oracle session in IE mode' 'Interactive verification required' 'No network requests, logins or legacy executables launched.'
 Write-Output ''
 Write-Output 'SECURITY NOTE: Java 6u45 and SMBv1 are legacy high-risk dependencies. Audit only; no changes performed. Do not enable SMB1 server solely to satisfy a screenshot.'
-Write-Output '========== SUMMARY =========='
-foreach($status in @('PASS','FAIL','REVIEW','MANUAL','SKIP','INFO')) { Write-Output ("{0,-7} {1,3}" -f $status,@($script:Results|Where-Object{$_.Status -eq $status}).Count) }
+Write-Section 'AUDIT SUMMARY'
+$counts=@{}
+foreach($status in @('PASS','FAIL','REVIEW','MANUAL','SKIP','INFO')) { $counts[$status]=@($script:Results|Where-Object{$_.Status -eq $status}).Count }
+Write-Output ('  PASS {0}  |  FAIL {1}  |  REVIEW {2}  |  MANUAL {3}  |  SKIP {4}  |  INFO {5}' -f $counts.PASS,$counts.FAIL,$counts.REVIEW,$counts.MANUAL,$counts.SKIP,$counts.INFO)
+Write-Output '  Counts are audit checks; detailed profile counts are shown above.'
 $fail=@($script:Results|Where-Object{$_.Status -eq 'FAIL'})
 $review=@($script:Results|Where-Object{$_.Status -eq 'REVIEW'})
 $manual=@($script:Results|Where-Object{$_.Status -eq 'MANUAL'})
-foreach($row in @($script:Results|Where-Object{$_.Status -in @('FAIL','REVIEW','MANUAL')})){Write-Output "$($row.Status) $($row.ID): $($row.Check)"}
+Write-Output "  Outstanding checks:"
+foreach($row in @($script:Results|Where-Object{$_.Status -in @('FAIL','REVIEW','MANUAL')})){Write-Output ("    [{0,-7}] {1} {2}" -f $row.Status,$row.ID,$row.Check)}
 $lm.Dispose();$lm32.Dispose();$users.Dispose()
-if($fail.Count){Write-Output 'RESULT: CONFIGURATION FAILED';exit 1}
-if($review.Count -or ($manual.Count -and -not $ConfigurationOnly)){Write-Output 'RESULT: VERIFICATION INCOMPLETE';exit 2}
-Write-Output 'RESULT: CONFIGURATION PASSED; manual browser/user checks are still required for full deployment acceptance.'
+if($fail.Count){Write-Output '  RESULT: CONFIGURATION FAILED (exit 1)';exit 1}
+if($review.Count -or ($manual.Count -and -not $ConfigurationOnly)){Write-Output '  RESULT: VERIFICATION INCOMPLETE (exit 2)';exit 2}
+Write-Output '  RESULT: CONFIGURATION PASSED (exit 0); manual browser/user checks are still required for full deployment acceptance.'
 exit 0

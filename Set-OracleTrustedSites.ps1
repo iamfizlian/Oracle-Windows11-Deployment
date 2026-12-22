@@ -26,7 +26,8 @@ $script:before=New-Object 'System.Collections.Generic.List[object]'
 $backup=Join-Path (Join-Path $env:ProgramData 'OracleLegacySetup\TrustedSitesBackups') ((Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+$PID)
 function Report($Status,$Label,$Message){
  switch($Status){'PASS'{$script:pass++};'FAIL'{$script:fail++};'REVIEW'{$script:review++}}
- Write-Output "[$Status] $Label : $Message"
+ Write-Output ("    [{0,-7}] {1}" -f $Status,$Label)
+ Write-Output ("               {0}" -f $Message)
 }
 function Read-Reg($Root,[string]$Path,[string]$Name){
  $k=$Root.OpenSubKey($Path,$false)
@@ -138,7 +139,7 @@ try{
 }catch{Report REVIEW 'Trusted Sites' $_.Exception.Message}
 finally{$lm.Dispose();$hku.Dispose()}
 if($Mode -eq 'Apply'){Write-Output "Original changed registry values: $backup"}
-Write-Output "TRUSTED SITES SUMMARY: PASS=$script:pass FAIL=$script:fail REVIEW=$script:review"
+Write-Output ("    PROFILE SUMMARY  |  PASS {0}  |  FAIL {1}  |  REVIEW {2}" -f $script:pass,$script:fail,$script:review)
 if($script:fail){exit 1}
 if($script:review){exit 2}
 exit 0

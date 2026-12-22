@@ -23,6 +23,7 @@ if($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitProcess){Write-Output
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 if(-not (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){Write-Output 'FAIL: Administrator or SYSTEM required.';exit 1}
 $script:Fail=0;$script:Review=0;$script:Reboot=$false
+$script:Counts=[ordered]@{PASS=0;FAIL=0;REVIEW=0;PENDING=0;INFO=0}
 $script:BackupRows=New-Object 'System.Collections.Generic.List[object]'
 $lm=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
 $lm32=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry32)
@@ -38,10 +39,18 @@ $policies=[ordered]@{
  InternetExplorerModeToolbarButtonEnabled=1
  InternetExplorerIntegrationReloadInIEModeAllowed=1
 }
+function Write-Section([string]$Title) {
+    Write-Output ''
+    Write-Output ('=' * 76)
+    Write-Output ('  ' + $Title)
+    Write-Output ('-' * 76)
+}
 function Report([string]$State,[string]$Step,[string]$Detail){
+ if($script:Counts.Contains($State)){$script:Counts[$State]++}
  if($State -eq 'FAIL'){$script:Fail++}
  if($State -eq 'REVIEW'){$script:Review++}
- Write-Output "[$State] $Step : $Detail"
+ Write-Output ("  [{0,-7}] {1}" -f $State,$Step)
+ Write-Output ("             {0}" -f $Detail)
 }
 function Step([string]$Name,[scriptblock]$Work){try{& $Work}catch{Report FAIL $Name $_.Exception.Message}}
 function Read-Reg($Root,[string]$Key,[string]$Name){
@@ -106,8 +115,10 @@ function Enable-CheckedFeature([string]$Name){
  elseif($state -eq 'EnablePending'){$script:Reboot=$true;Report PENDING $Name "$state; reboot and recheck"}
  else{throw "$Name returned state $state"}
 }
+Write-Section "ORACLE WORKSTATION | DEPLOYMENT"
 Write-Output "Oracle deployment on $env:COMPUTERNAME at $(Get-Date -Format s)"
 Write-Output 'WARNING: Java 6u45 and SMBv1 are unsupported legacy dependencies. Use only on authorized Oracle workstations.'
+Write-Section '01  Preflight and package validation'
 try{
  $configPath=Join-Path $PSScriptRoot 'deployment.local.json'
  if(-not (Test-Path -LiteralPath $configPath -PathType Leaf)){throw 'Missing deployment.local.json. Copy deployment.example.json and supply your deployment values.'}
@@ -129,7 +140,7 @@ try{
  @('Enterprise_IE_Mode\C-windows-PolicyDefinitions-en-US\msedgeupdate.adml','0db5f58c4ab01b45627a18b995f46500fad633d5d58a9087e177f31f9aa8d4c4',"$env:windir\PolicyDefinitions\en-US\msedgeupdate.adml")
  )
  $resolved=@(foreach($row in $payload){[pscustomobject]@{Source=(Resolve-Payload $row[0] $row[1]);Target=$row[2]}})
- $null=Resolve-Payload 'Set-OracleTrustedSites.ps1' 'a69a927950da337c7d4704311b27839ed1dc544d1664e19720b3cf2dac6e8041'
+ $null=Resolve-Payload 'Set-OracleTrustedSites.ps1' 'cd31bfa5ac788058228d015a14cb9a85f01a240a5cf4e4bc6ee2aa785796cb87'
  $siteSource=Resolve-Payload 'sites.xml' ([string]$config.SiteListSHA256)
  $jre=Resolve-Payload 'jre-6u45-windows-i586.exe' '48c2893738109b833b07ecc7129879dc900c272ebefdad41826ff93d543ca4e9'
  if(-not $LGPOPath -and (Test-Path -LiteralPath (Join-Path $PackageRoot 'LGPO.exe'))){$LGPOPath=Join-Path $PackageRoot 'LGPO.exe'}
@@ -140,7 +151,8 @@ try{
  }
  New-Item -Path $backup -ItemType Directory -Force|Out-Null
  Report PASS 'Preflight' "All six original files and Trusted Sites helper validated by SHA256. Backups: $backup"
-}catch{Report FAIL 'Preflight' $_.Exception.Message;exit 1}
+}catch{Report FAIL 'Preflight' $_.Exception.Message;Write-Section 'DEPLOYMENT RESULT: FAILED (exit 1)';Write-Output 'Preflight did not pass; no deployment steps started.';exit 1}
+Write-Section '02  Edge policy templates and site list'
 # Step 1: avoid creating mismatched template pairs when an existing template differs.
 $blockedTemplates=@($resolved|Where-Object{(Test-Path -LiteralPath $_.Target -PathType Leaf) -and ((Get-FileHash -LiteralPath $_.Target).Hash -ne (Get-FileHash -LiteralPath $_.Source).Hash)})
 if($blockedTemplates.Count -and -not $ReplaceExistingTemplates){
@@ -148,6 +160,7 @@ if($blockedTemplates.Count -and -not $ReplaceExistingTemplates){
 }else{foreach($r in $resolved){Step "Step 1 $($r.Target)" {Copy-Checked $r.Source $r.Target -ReplaceDifferent:$ReplaceExistingTemplates}}}
 # Step 3 before policy
 Step 'Step 3 Copy site list' {Copy-Checked $siteSource 'C:\sites.xml' -ReplaceDifferent:$ReplaceExistingSiteList}
+Write-Section '03  Microsoft Edge IE-mode policies'
 # Steps 2,3,4,5,7. Microsoft documents the file URI for local XML.
 Step 'Edge policy settings' {
  if(-not (Test-Path -LiteralPath 'C:\sites.xml')){throw 'C:\sites.xml missing.'}
@@ -174,6 +187,7 @@ Step 'Edge policy settings' {
   Set-CheckedReg $lm 'HKLM' $edge $name $policies[$name] $kind -AlreadyBackedUp:([bool]$LGPOPath)
  }
 }
+Write-Section '04  Trusted Sites - machine and user profiles'
 # Step 6: machine, existing profiles (loaded or offline), and Default profile.
 Step 'Step 6 Trusted Sites - all profiles' {
  $helperPath=Join-Path $PackageRoot 'Set-OracleTrustedSites.ps1'
@@ -185,6 +199,7 @@ Step 'Step 6 Trusted Sites - all profiles' {
  elseif($process.ExitCode -ne 0){Report REVIEW 'Step 6' 'One or more profiles could not be verified; see output above.'}
  else{Report PASS 'Step 6' 'All targeted profiles and applicable machine/default settings verified.'}
 }
+Write-Section '05  Java runtime (x86)'
 # Supplied Java6 x86. No install or reboot forced if exact version exists.
 Step 'Java 6 Update 45 x86' {
  if(Check-Java){Report PASS 'Java 6u45 x86' 'Already registered and java.exe present';return}
@@ -195,6 +210,7 @@ Step 'Java 6 Update 45 x86' {
  elseif($p.ExitCode -in @(3010,1641)){Report PENDING 'Java' 'Recheck after reboot'}
  else{throw "Installer exit $($p.ExitCode) but x86 registry/binary missing"}
 }
+Write-Section '06  Windows SMB features'
 # Screenshot shows SMB1 and SMB Direct. Client + parent by default.
 Step 'SMB1 Client' {Enable-CheckedFeature 'SMB1Protocol-Client'}
 Step 'SMB1 parent' {
@@ -208,12 +224,18 @@ Step 'SMB1 server' {
  if($EnableSmb1Server){Enable-CheckedFeature 'SMB1Protocol-Server'}
  else{$f=Get-WindowsOptionalFeature -Online -FeatureName 'SMB1Protocol-Server';Report INFO 'SMB1 server' "Left unchanged ($($f.State)); only opt in if separately required."}
 }
-Write-Output 'VERIFY: restart Edge normally in intended user session, edge://policy, edge://compat/enterprise (approved sites), edge://compat/iediagnostic, and Oracle launch. No forced Edge/Windows restart.'
-Write-Output "Backups: $backup"
-Write-Output "SUMMARY: failures=$script:Fail; reviews=$script:Review; rebootRequired=$script:Reboot"
+Write-Section 'DEPLOYMENT SUMMARY'
+Write-Output ('  PASS {0}  |  FAIL {1}  |  REVIEW {2}  |  PENDING {3}  |  INFO {4}' -f $script:Counts.PASS,$script:Counts.FAIL,$script:Counts.REVIEW,$script:Counts.PENDING,$script:Counts.INFO)
+Write-Output '  Counts are deployment check rows; detailed profile counts are shown above.'
+Write-Output ("  Reboot required : {0}" -f $script:Reboot)
+Write-Output ("  Backup location : {0}" -f $backup)
 $lm.Dispose();$lm32.Dispose();$hku.Dispose()
-if($script:Fail){Write-Output 'RESULT: Incomplete (failure).';exit 1}
-if($script:Review){Write-Output 'RESULT: Incomplete (review required).';exit 2}
-if($script:Reboot){Write-Output 'RESULT: Configured, reboot required before acceptance.';exit 3010}
-Write-Output 'RESULT: Configuration applied. User-session verification still required.'
+if($script:Fail){Write-Output '  RESULT: FAILED (exit 1) - correct failed checks and rerun.';exit 1}
+if($script:Review){Write-Output '  RESULT: REVIEW REQUIRED (exit 2) - resolve review items before acceptance.';exit 2}
+if($script:Reboot){Write-Output '  RESULT: REBOOT REQUIRED (exit 3010) - reboot and rerun the audit.';exit 3010}
+Write-Output '  RESULT: CONFIGURATION APPLIED (exit 0)'
+Write-Output '  Acceptance: restart Edge normally; confirm edge://policy,'
+Write-Output '              edge://compat/enterprise, edge://compat/iediagnostic'
+Write-Output '              and successful Oracle launch as the intended user.'
+Write-Output '  No forced Edge or Windows restart.'
 exit 0

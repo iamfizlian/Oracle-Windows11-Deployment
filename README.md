@@ -26,6 +26,8 @@ The apply script calls the Trusted Sites helper automatically, backs up changed 
 .\Test-OracleSetup.ps1
 ```
 
+Use `-Detailed` to display expected values and details even for successful checks. Default output shows every check and its observed value; failure, review, and manual checks include expected values and supporting details. Plain-text sections and status labels work in Datto output without ANSI colors.
+
 The audit does not change settings; it temporarily mounts offline user registry hives and unloads its own mounts. Confirm the effective site list and policy in Edge after a normal restart and test the application in the intended user's browser.
 
 Exit codes: apply 0 = config applied, 1 = failure, 2 = review, 3010 = reboot required. Audit 0 = pass, 1 = fail, 2 = review or manual acceptance outstanding. The `-ConfigurationOnly` audit switch excludes manual checks from the exit status.

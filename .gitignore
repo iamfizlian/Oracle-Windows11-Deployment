@@ -1,0 +1,9 @@
+deployment.local.json
+sites.xml
+*.exe
+*.zip
+*.docx
+Enterprise_IE_Mode/
+*.admx
+*.adml
+*.log

@@ -1,0 +1,7 @@
+{
+  "TrustedDomain": "example.invalid",
+  "SiteListSHA256": "REPLACE_WITH_APPROVED_SHA256",
+  "ExpectedSites": [
+    "erp.example.invalid:8000"
+  ]
+}
